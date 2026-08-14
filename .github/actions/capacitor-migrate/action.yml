@@ -1,0 +1,123 @@
+name: 'Capacitor Plugin Migrate'
+description: 'Runs the official Capacitor plugin + example app migrators. Deterministic, no AI.'
+
+inputs:
+  migration-package:
+    description: 'Plugin migrator: npm spec (@capacitor/plugin-migration-v8-to-v9@latest) or github:owner/repo[#ref]'
+    required: true
+  capacitor-cli-tag:
+    description: 'Capacitor CLI dist-tag used to run `cap migrate` on the example app'
+    required: true
+    default: 'next'
+  example-app-dir:
+    description: 'Path to the example/test app. Leave empty if the plugin has none.'
+    required: false
+    default: 'example-app'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up JDK 21
+      uses: actions/setup-java@v5
+      with:
+        java-version: '21'
+        distribution: 'zulu'
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: 24
+
+    - name: Build plugin
+      shell: bash
+      run: |
+        npm i
+        npm run build
+
+    - name: Migrate plugin
+      shell: bash
+      env:
+        MIGRATION_PACKAGE: ${{ inputs.migration-package }}
+      run: |
+        # The migrator shells out to ./gradlew to update the wrapper.
+        chmod +x android/gradlew || true
+        case "$MIGRATION_PACKAGE" in
+          github:*)
+            # The migrator's bin requires ./dist, which is only produced by its
+            # `prepublishOnly` script — so a bare `npx github:...` would fail.
+            # Clone and build it explicitly instead.
+            spec="${MIGRATION_PACKAGE#github:}"
+            repo="${spec%%#*}"
+            ref=""
+            case "$spec" in *#*) ref="${spec#*#}" ;; esac
+            set --
+            if [ -n "$ref" ]; then set -- --branch "$ref"; fi
+            git clone --depth 1 "$@" "https://github.com/$repo" "$RUNNER_TEMP/migrator"
+            ( cd "$RUNNER_TEMP/migrator" && npm i && npm run build )
+            # Run from the repo root: the migrator operates on process.cwd().
+            node "$RUNNER_TEMP/migrator/bin/migrate-capacitor-plugin"
+            ;;
+          *)
+            # Passed as an argv element, never evaluated by the shell.
+            npx -y "$MIGRATION_PACKAGE"
+            ;;
+        esac
+        # The example app consumes the plugin via `file:../`, so rebuild it with
+        # the migrated sources before the app migration resolves it.
+        npm run build
+
+    - name: Migrate example app
+      if: inputs.example-app-dir != ''
+      shell: bash
+      working-directory: ${{ inputs.example-app-dir }}
+      env:
+        CAPACITOR_CLI_TAG: ${{ inputs.capacitor-cli-tag }}
+      run: |
+        chmod +x android/gradlew || true
+        npm i --legacy-peer-deps
+        # `cap migrate` runs whichever CLI is installed, so the target-major CLI
+        # has to be in place first.
+        npm i -D "@capacitor/cli@${CAPACITOR_CLI_TAG}" --legacy-peer-deps
+        # `cap migrate` runs `cap sync` internally, which fails without `dist/`.
+        npm run build
+        npx cap migrate --noprompt --packagemanager npm
+
+    # `cap migrate` sequences every Android step *after* its internal `cap sync`,
+    # so a sync failure skips the whole Android migration. It exits non-zero when
+    # that happens, but this asserts the outcome rather than trusting the exit
+    # code — a silently unmigrated example app must never look like success.
+    - name: Verify example app was actually migrated
+      if: inputs.example-app-dir != ''
+      shell: bash
+      env:
+        EXAMPLE_APP_DIR: ${{ inputs.example-app-dir }}
+      run: |
+        variables="${EXAMPLE_APP_DIR}/android/variables.gradle"
+        if [ ! -f "$variables" ]; then
+          echo "::notice::$variables not present; skipping migration assertion."
+          exit 0
+        fi
+        if git diff --quiet -- "$variables"; then
+          echo "::error::cap migrate left $variables unchanged."
+          echo "::error::Its Android steps run after 'cap sync'; a sync failure skips them all."
+          exit 1
+        fi
+        echo "$variables updated — Android migration ran."
+
+    - name: Summarise deterministic migration
+      if: always()
+      shell: bash
+      env:
+        MIGRATION_PACKAGE: ${{ inputs.migration-package }}
+        CAPACITOR_CLI_TAG: ${{ inputs.capacitor-cli-tag }}
+      run: |
+        {
+          echo '### Deterministic migration'
+          echo
+          echo "- plugin: \`$MIGRATION_PACKAGE\`"
+          echo "- example app: \`npx cap migrate\` via \`@capacitor/cli@$CAPACITOR_CLI_TAG\`"
+          echo
+          echo '```'
+          git --no-pager diff --stat
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"

@@ -26,6 +26,19 @@ on:
         required: false
         type: string
 
+# Inference provider. Copilot is the default because GitHub bills it to the
+# *repository owner's* Copilot seat via the built-in GITHUB_TOKEN — which is free
+# for open-source maintainers and costs the workflow's author nothing.
+#
+# To use Anthropic instead, replace the line below with:
+#
+#   engine:
+#     id: claude
+#     env:
+#       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+#
+# That moves *all* inference to your key, including the threat-detection job, and
+# no Copilot credits are consumed. `max-ai-credits` applies either way.
 engine: copilot
 
 # Linux is required, not merely preferred:
@@ -72,109 +85,39 @@ safe-outputs:
     labels: [uplift, automated]
     # Fail loudly rather than opening an empty PR that implies work happened.
     if-no-changes: error
-    # gh-aw protects dependency manifests by default, and both tools edit
-    # `package.json` and `build.gradle` by design. Every PR will therefore carry
-    # an automatic REQUEST_CHANGES review listing them. That is a feature here:
-    # it forces a human to look at the build and dependency changes.
+
+    # `request_review` looks right but is unusable here. gh-aw logs "will create
+    # pull request with caution" and then hard-refuses the push:
+    #   ERR_VALIDATION: Signed-commit payload violates file-protection policy
+    #   (request_review): android/build.gradle, package.json, ...
+    # Editing those files is the entire point of a Capacitor major migration, so
+    # the policy would block every successful run. The real guardrail is
+    # `draft: true` plus a human reviewer, which is unchanged.
     protected-files:
-      policy: request_review
+      policy: allowed
+
+    # gh-aw's signed-commit path goes through the GraphQL createCommitOnBranch
+    # API, which cannot represent mode 100755 — it silently drops the executable
+    # bit on `android/gradlew`, breaking the Gradle wrapper for anyone who checks
+    # out the branch. This repo has no branch protection requiring signatures,
+    # so a normal push is both safe and correct here.
+    signed-commits: false
+
+    # Issue fallback is unreliable on forks (issues are disabled by default), and
+    # a failed fallback just buries the real error under a second one.
+    fallback-as-issue: false
 
 # `steps` (not `pre-steps`) — injected after gh-aw's checkout and before the
 # agent runs. `pre-steps` would execute against an empty workspace.
+#
+# This is the *same* composite action Tier 1 uses, so the deterministic half can
+# never drift between the two workflows.
 steps:
-  - name: Set up JDK 21
-    uses: actions/setup-java@v5
+  - name: Migrate (deterministic)
+    uses: ./.github/actions/capacitor-migrate
     with:
-      java-version: '21'
-      distribution: 'zulu'
-  # gh-aw hoists and dedupes this against its own Node setup, so it lands
-  # immediately after checkout — before anything below runs.
-  - name: Set up Node.js
-    uses: actions/setup-node@v7
-    with:
-      node-version: 24
-
-  # ---- Deterministic step 1: migrate the plugin -----------------------------
-  - name: Build plugin
-    run: |
-      npm i
-      npm run build
-
-  - name: Migrate plugin
-    env:
-      MIGRATION_PACKAGE: ${{ inputs.migration_package }}
-    run: |
-      # The migrator shells out to ./gradlew to update the wrapper.
-      chmod +x android/gradlew || true
-      case "$MIGRATION_PACKAGE" in
-        github:*)
-          # The migrator's bin requires ./dist, which is only produced by its
-          # `prepublishOnly` script — so a bare `npx github:...` would fail.
-          # Clone and build it explicitly instead.
-          spec="${MIGRATION_PACKAGE#github:}"
-          repo="${spec%%#*}"
-          ref=""
-          case "$spec" in *#*) ref="${spec#*#}" ;; esac
-          set --
-          if [ -n "$ref" ]; then set -- --branch "$ref"; fi
-          git clone --depth 1 "$@" "https://github.com/$repo" "$RUNNER_TEMP/migrator"
-          ( cd "$RUNNER_TEMP/migrator" && npm i && npm run build )
-          # Run from the repo root: the migrator operates on process.cwd().
-          node "$RUNNER_TEMP/migrator/bin/migrate-capacitor-plugin"
-          ;;
-        *)
-          # Passed as an argv element, never evaluated by the shell.
-          npx -y "$MIGRATION_PACKAGE"
-          ;;
-      esac
-      # The example app consumes the plugin via `file:../`, so rebuild it with
-      # the migrated sources before the app migration resolves it.
-      npm run build
-
-  # ---- Deterministic step 2: migrate the example app -----------------------
-  - name: Migrate example app
-    working-directory: ./example-app
-    env:
-      CAPACITOR_CLI_TAG: ${{ inputs.capacitor_cli_tag }}
-    run: |
-      chmod +x android/gradlew || true
-      npm i --legacy-peer-deps
-      # `cap migrate` runs whichever CLI is installed, so the target-major CLI
-      # has to be in place first.
-      npm i -D "@capacitor/cli@${CAPACITOR_CLI_TAG}" --legacy-peer-deps
-      # `cap migrate` runs `cap sync` internally, which fails without `dist/`.
-      npm run build
-      npx cap migrate --noprompt --packagemanager npm
-
-  # `cap migrate` sequences every Android step *after* its internal `cap sync`,
-  # so a sync failure skips the whole Android migration. It exits non-zero when
-  # that happens, but this asserts the outcome rather than trusting the exit
-  # code — a silently unmigrated example app must never reach the agent.
-  - name: Verify example app was actually migrated
-    run: |
-      if git diff --quiet -- example-app/android/variables.gradle; then
-        echo "::error::cap migrate left example-app/android/variables.gradle unchanged."
-        echo "::error::Its Android steps run after 'cap sync'; a sync failure skips them all."
-        exit 1
-      fi
-      echo "example-app/android/variables.gradle updated — Android migration ran."
-
-  - name: Summarise deterministic migration
-    if: always()
-    env:
-      MIGRATION_PACKAGE: ${{ inputs.migration_package }}
-      CAPACITOR_CLI_TAG: ${{ inputs.capacitor_cli_tag }}
-    run: |
-      {
-        echo '### Deterministic migration'
-        echo
-        echo "- plugin: \`$MIGRATION_PACKAGE\`"
-        echo "- example app: \`npx cap migrate\` via \`@capacitor/cli@$CAPACITOR_CLI_TAG\`"
-        echo
-        echo '```'
-        git --no-pager diff --stat
-        echo '```'
-      } >> "$GITHUB_STEP_SUMMARY"
+      migration-package: ${{ inputs.migration_package }}
+      capacitor-cli-tag: ${{ inputs.capacitor_cli_tag }}
 ---
 
 # Capacitor Plugin Uplift Agent

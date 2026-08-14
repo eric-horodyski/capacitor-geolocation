@@ -1,127 +1,154 @@
-# Capacitor Plugin Uplift Agent (prototype)
+# Capacitor Plugin Uplift
 
-A manually-triggered agent that runs the **official Capacitor plugin migrator**, then builds, tests,
-fixes, and reports on the result — ending in a **draft** PR.
+Two-tier tooling for migrating a Capacitor plugin to the next Capacitor major.
 
-This is an experiment on a fork before considering it for the wider plugin fleet.
+**Tier 1 is free and uses no AI.** Most plugins should never need Tier 2.
 
-## Design
+| Tier | Workflow | AI | Cost |
+| --- | --- | --- | --- |
+| 1 | `Capacitor Plugin Migrate (no AI)` | none | free |
+| 2 | `Capacitor Plugin Uplift Agent` | yes | billed to *your* account |
+
+Both share [`.github/actions/capacitor-migrate`](../actions/capacitor-migrate/action.yml), so the
+deterministic half can never drift between them.
+
+---
+
+## Tier 1 — deterministic (start here)
+
+Actions → **Capacitor Plugin Migrate (no AI)** → Run workflow.
+
+It runs the two official migrators, validates, and either opens a draft PR or tells you to escalate:
 
 ```
-workflow_dispatch  →  official migrator  →  agent build/test/fix loop  →  draft PR
-                      (no AI credits)       (AI credits)                  (no AI credits)
+plugin migrator  →  npx cap migrate  →  build + test  →  draft PR
+                                                      ↘  fail → run Tier 2
 ```
 
-The deterministic half is [`ionic-team/migrate-capacitor-plugin`](https://github.com/ionic-team/migrate-capacitor-plugin),
-not something we maintain. That is the whole point: the migrator is the reusable, fleet-wide tool,
-and the agent exists only to catch what a generic migrator cannot know about a specific plugin.
+No API key, no secret, no entitlement. Actions minutes are free on public repos.
 
-| File | Role |
+### What the tools do
+
+**Plugin** — [`ionic-team/migrate-capacitor-plugin`](https://github.com/ionic-team/migrate-capacitor-plugin):
+`package.json` deps, `android/build.gradle` (AGP, compileSdk, minSdk), Gradle wrapper,
+`Package.swift`, podspec.
+
+**Example app** — `npx cap migrate`: deps, iOS deployment target, `Podfile`, `AppDelegate.swift`,
+`AndroidManifest.xml` `configChanges`, Gradle wrapper, `build.gradle`, `variables.gradle`.
+
+Neither tool touches the other's territory, which is why both are needed.
+
+### Why plugin-first
+
+The example app consumes the plugin via `file:../`, and its target values come *from* the migrated
+plugin. App-first has nothing to align to. Also: `cap migrate` runs `cap sync` internally, which
+fails without `dist/` — hence the build before the migrate.
+
+---
+
+## Tier 2 — the agent (only when Tier 1 fails)
+
+Actions → **Capacitor Plugin Uplift Agent** → Run workflow.
+
+Same deterministic migration, then an AI agent diagnoses build failures, fixes them, and reports
+what the tools missed. Ends in a draft PR.
+
+Use it when Tier 1 reports that the migrated plugin doesn't build — dead code that no longer
+compiles, moved APIs, conditionals that need adding, dependencies that no longer resolve.
+
+### Who pays
+
+Inference bills the **repository owner**, never the workflow's author:
+
+| Your repo | Who pays |
 | --- | --- |
-| [`../workflows/capacitor-plugin-uplift.md`](../workflows/capacitor-plugin-uplift.md) | Agent workflow source — **edit this** |
-| `../workflows/capacitor-plugin-uplift.lock.yml` | Compiled Actions workflow — **generated, do not edit** |
+| Personal repo | Your own Copilot seat — **free** for OSS maintainers |
+| Org repo | The org, and only if an owner enables "Allow use of Copilot CLI billed to the organization" |
 
-Built with [GitHub Agentic Workflows](https://github.github.com/gh-aw/) (`gh-aw`).
+**If you're in an org and don't want it billed there: run Tier 2 on your personal fork, then PR
+upstream.** Personal fork → personal seat → the org pays nothing.
 
-> Keep docs like this one **out of `.github/workflows/`** — `gh aw compile` treats every `.md` in
-> that directory as a workflow source.
+### Using Anthropic instead
+
+Replace `engine: copilot` in
+[`capacitor-plugin-uplift.md`](../workflows/capacitor-plugin-uplift.md) with:
+
+```yaml
+engine:
+  id: claude
+  env:
+    ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+```
+
+That moves **all** inference to your key — including the threat-detection job — and consumes zero
+Copilot credits. `max-ai-credits` applies either way. Then `gh aw compile`.
+
+### Cost controls
+
+| Control | Value | Effect |
+| --- | --- | --- |
+| `max-ai-credits` | 150 | Agent hard cap (1 AIC = $0.01) |
+| `threat-detection.max-ai-credits` | 40 | Separate cap for detection |
+| `max-turns` | 50 | Iteration limit |
+| `timeout-minutes` | 60 | Wall-clock limit |
+
+Hard ceiling **190 AIC (~$1.90) per run**.
+
+Permissions are split so no job can both think and write — the agent gets `contents: read` and
+cannot open PRs; safe-outputs gets write and has no inference. PRs are forced to draft, which is
+the guardrail: a human must review before anything merges.
+
+> gh-aw's `protected-files: request_review` policy is deliberately **not** used. It hard-refuses the
+> push when protected files change, and a Capacitor major migration always changes `build.gradle`
+> and `package.json` — so it would block every successful run. `signed-commits` is also off, because
+> gh-aw's signed-commit path uses a GraphQL API that cannot represent mode `100755` and silently
+> drops the executable bit on `android/gradlew`.
+
+```sh
+gh aw logs capacitor-plugin-uplift   # AIC per run
+gh aw audit <run-id>                 # single-run deep dive
+```
+
+---
 
 ## Editing
+
+Tier 1 is a normal workflow — edit and commit.
+
+Tier 2 is compiled by [gh-aw](https://github.github.com/gh-aw/):
 
 ```sh
 gh extension install github/gh-aw     # once
 gh aw compile capacitor-plugin-uplift # after every edit to the .md
 ```
 
-Commit **both** the `.md` and the `.lock.yml`. Actions runs the lock file.
+Commit **both** the `.md` and the `.lock.yml`.
 
-## Running it
+> Keep docs like this one **out of `.github/workflows/`** — `gh aw compile` treats every `.md`
+> there as a workflow source.
 
-Actions → **Capacitor Plugin Uplift Agent** → *Run workflow*:
+---
 
-- **migration_package** — either an npm spec (`@capacitor/plugin-migration-v8-to-v9@latest`) or a
-  GitHub spec (`github:owner/repo#ref`).
-- **additional_instructions** — optional free-text guidance.
+## Constraints
 
-`workflow_dispatch` only appears in the UI once the workflow is on the default branch.
+- **Linux only.** gh-aw refuses macOS runners. It's also the safer platform for `cap migrate`: on
+  Linux the CLI skips `pod install` and continues, while on macOS a CocoaPods failure aborts the
+  migration before any Android step runs.
+- **iOS is never validated.** Capacitor 9 needs Xcode 27, not on hosted runners. Every iOS change
+  from either tool needs manual review. Both tiers say so in their PR body.
+- **Pre-release dependencies.** While the target major is in alpha, the migrators point at `next`.
+  Check before merging.
+- **CI won't run on generated PRs.** PRs created with `GITHUB_TOKEN` don't trigger `pull_request`
+  workflows. The workflow's own build is the validation.
 
-### Why the default is a GitHub spec
+---
 
-`@capacitor/plugin-migration-v8-to-v9` **is not published to npm yet** — only
-`@capacitor/plugin-migration-v7-to-v8@0.0.1` exists. The migrator repo's `main` already targets
-Capacitor 9, so the workflow defaults to building it from source.
+## Adapting to another plugin
 
-A bare `npx github:ionic-team/migrate-capacitor-plugin` does **not** work: its `bin` requires
-`./dist`, which is only produced by `prepublishOnly`. The workflow therefore clones, runs
-`npm i && npm run build`, and invokes `bin/` directly. Switch to the npm spec once it ships.
+The composite action takes `example-app-dir` and skips the app migration when it's empty, so
+plugins without an example app work unchanged. Everything else is repo-agnostic except the
+validation commands in Tier 1, which assume `npm run verify:android` and an `example-app/`.
 
-## What the migrator does (verified locally against this plugin)
-
-Exit 0, 8 files changed:
-
-| Area | Change |
-| --- | --- |
-| `package.json` | Capacitor deps → `next` (currently **9.0.0-alpha.5**), peer → `>=9.0.0-alpha.5` |
-| `android/build.gradle` | AGP → 9.2.1, `compileSdk` → 37, `minSdk` → 26, drops the Kotlin plugin + `kotlin_version` |
-| Gradle wrapper | → 9.5.1 |
-| `Package.swift` | iOS 16, capacitor-swift-pm → 9.0.0-alpha.5, **removes the Cordova product** |
-| podspec | deployment target → 16.0 |
-
-Android built and tested clean afterwards (`./gradlew build test` → `BUILD SUCCESSFUL`), with
-API 37 auto-downloaded by AGP. Dropping the Kotlin plugin is correct: AGP 9 has built-in Kotlin
-support, and this repo's `if (project.extensions.findByName('kotlin') == null)` guard handles it.
-
-## What the migrator misses — the agent's actual job
-
-Confirmed on this plugin:
-
-1. **The example app is not migrated at all.** The migrator only touches the plugin. `example-app/`
-   stays on `minSdk 24` / `compileSdk 36` / AGP 8.13.0 / Gradle 8.14.3 while the plugin moves to
-   26/37/9.2.1/9.5.1 — a guaranteed `minSdk` conflict on `assembleDebug`.
-2. **Silent `Unable to find` warnings** for paths this plugin does not have
-   (`ios/Plugin.xcodeproj/project.pbxproj`, `ios/Podfile`, `.prettierignore`). Easy to miss, and they
-   mean those migration steps simply did not happen.
-3. **`targetSdkVersion` is removed, not updated** — plausible for AGP 9 libraries, but worth a human
-   confirming rather than assuming.
-4. **Alpha dependencies.** `next` resolves to a pre-release; that materially affects mergeability.
-
-The workflow prompt names all four categories explicitly.
-
-## iOS
-
-The agent runs on Linux and **cannot build iOS**. It is instructed to list every iOS change as
-explicitly unvalidated and never claim an iOS build passed. Capacitor 9 requires Xcode 27, which is
-not yet on GitHub-hosted runners, so iOS validation is a follow-up rather than an oversight.
-
-## Cost and safety controls
-
-Inference bills the **repository owner's** Copilot seat via `copilot-requests: write` on the built-in
-`GITHUB_TOKEN` — no PAT, no secret to configure. In an *organization*-owned repo the same setup bills
-the organization instead; re-check this before promoting beyond a personal fork.
-
-| Control | Value | Effect |
-| --- | --- | --- |
-| `max-ai-credits` | 150 | Agent job hard cap (1 AIC = $0.01, so $1.50) |
-| `threat-detection.max-ai-credits` | 40 | Separate cap for the detection job ($0.40) |
-| `max-turns` | 50 | Agent iteration limit |
-| `timeout-minutes` | 60 | Wall-clock limit |
-
-Hard ceiling: **190 AIC (~$1.90) per run**. Actions minutes are free on public repos.
-
-Permissions are split so no single job can both think and write:
-
-- **agent** — `contents: read` + `copilot-requests: write`. Cannot push or open PRs.
-- **safe_outputs** — `contents: write` + `pull-requests: write`. No inference.
-
-All changes flow through gh-aw's safe-outputs job as a validated patch. PRs are forced to
-`draft: true`. Because the migrator edits `package.json` and `build.gradle` — both on gh-aw's
-protected manifest list — every PR also gets an automatic `REQUEST_CHANGES` review naming them.
-
-## Measuring usage
-
-```sh
-gh aw logs capacitor-plugin-uplift   # per-run duration, tokens, AIC
-gh aw audit <run-id>                 # single-run deep dive
-```
-
-AIC figures are best-effort estimates; confirm real spend in GitHub's Copilot billing dashboard.
+If the agent applies the same fix across several plugins, that's a bug report for
+`migrate-capacitor-plugin` or the Capacitor CLI — not something to encode here. Every gap closed
+upstream is one every plugin gets for free, without adopting any of this.

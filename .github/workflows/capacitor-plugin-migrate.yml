@@ -1,0 +1,142 @@
+# Tier 1 — deterministic Capacitor plugin migration. No AI, no API key, no cost.
+#
+# Runs the two official migrators, validates the result, and opens a draft PR if
+# it builds. If validation fails, this workflow stops and points you at the Tier 2
+# agent workflow, which is the only part that consumes AI credits.
+#
+# Most plugins should never need Tier 2.
+
+name: 'Capacitor Plugin Migrate (no AI)'
+
+on:
+  workflow_dispatch:
+    inputs:
+      migration_package:
+        description: 'Plugin migrator: npm spec (@capacitor/plugin-migration-v8-to-v9@latest) or github:owner/repo[#ref]'
+        required: true
+        type: string
+        default: 'github:ionic-team/migrate-capacitor-plugin'
+      capacitor_cli_tag:
+        description: 'Capacitor CLI dist-tag used to run `cap migrate` on the example app'
+        required: true
+        type: string
+        default: 'next'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Migrate (deterministic)
+        uses: ./.github/actions/capacitor-migrate
+        with:
+          migration-package: ${{ inputs.migration_package }}
+          capacitor-cli-tag: ${{ inputs.capacitor_cli_tag }}
+
+      - name: Fail if the migrators changed nothing
+        run: |
+          if git diff --quiet; then
+            echo "::error::The migrators produced no changes. Is this plugin already migrated?"
+            exit 1
+          fi
+
+      # Each check runs even if an earlier one failed, so the summary reports
+      # every problem at once rather than only the first.
+      - name: Validate — plugin build and tests
+        id: verify_plugin
+        continue-on-error: true
+        run: npm run verify:android
+
+      - name: Validate — example app build
+        id: verify_example
+        continue-on-error: true
+        run: |
+          cd example-app
+          npx cap sync
+          cd android
+          ./gradlew clean assembleDebug
+
+      - name: Collect validation result
+        id: validation
+        run: |
+          plugin='${{ steps.verify_plugin.outcome }}'
+          example='${{ steps.verify_example.outcome }}'
+          {
+            echo '### Validation'
+            echo
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Plugin build + tests | $plugin |"
+            echo "| Example app build | $example |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$plugin" = 'success' ] && [ "$example" = 'success' ]; then
+            echo 'passed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'passed=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open draft PR
+        if: steps.validation.outputs.passed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CAPACITOR_CLI_TAG: ${{ inputs.capacitor_cli_tag }}
+          MIGRATION_PACKAGE: ${{ inputs.migration_package }}
+        run: |
+          branch="uplift/capacitor-${CAPACITOR_CLI_TAG}-${GITHUB_RUN_ID}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -b "$branch"
+          git add -A
+          git commit -m "chore: migrate plugin and example app to Capacitor ${CAPACITOR_CLI_TAG}"
+          git push origin "$branch"
+
+          {
+            echo "Automated deterministic migration. **No AI was used.**"
+            echo
+            echo "| Tool | Spec |"
+            echo "| --- | --- |"
+            echo "| Plugin migrator | \`${MIGRATION_PACKAGE}\` |"
+            echo "| Example app | \`npx cap migrate\` via \`@capacitor/cli@${CAPACITOR_CLI_TAG}\` |"
+            echo
+            echo '### Validation performed'
+            echo
+            echo '- `npm run verify:android` — plugin build and unit tests'
+            echo '- `npx cap sync && ./gradlew clean assembleDebug` — example app'
+            echo
+            echo '### Not validated'
+            echo
+            echo 'iOS was **not** built. This job runs on Linux, and Capacitor 9 requires an'
+            echo 'Xcode version not yet available on hosted runners. Review every iOS change'
+            echo '(`Package.swift`, podspec, `Podfile`, deployment targets) by hand.'
+            echo
+            echo 'Check whether the migrators pulled in pre-release dependencies before merging.'
+          } > /tmp/pr-body.md
+
+          gh pr create --draft \
+            --title "chore: migrate to Capacitor ${CAPACITOR_CLI_TAG}" \
+            --body-file /tmp/pr-body.md \
+            --head "$branch" \
+            --base "${GITHUB_REF_NAME}"
+
+      - name: Report failure and point at the agent
+        if: steps.validation.outputs.passed != 'true'
+        run: |
+          {
+            echo
+            echo '### Deterministic migration was not enough'
+            echo
+            echo 'The migrators ran, but the result does not build. No pull request was opened.'
+            echo
+            echo 'Next step: run the **Capacitor Plugin Uplift Agent** workflow, which repeats'
+            echo 'this migration and then uses an AI agent to diagnose and fix the failures.'
+            echo 'That workflow is the only one that consumes AI credits.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo '::error::Migration did not produce a building plugin. See the job summary.'
+          exit 1
