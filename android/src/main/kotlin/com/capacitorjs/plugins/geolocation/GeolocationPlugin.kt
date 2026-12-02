@@ -43,6 +43,7 @@ class GeolocationPlugin : Plugin() {
         notifyListeners("nativeIslands:$event", JSObject.fromJSONObject(payload))
     }
     private val watchingCalls: MutableMap<String, PluginCall> = mutableMapOf()
+    private val watchJobs = WatchJobs()
 
     companion object {
         const val LOCATION_ALIAS: String = "location"
@@ -245,6 +246,7 @@ class GeolocationPlugin : Plugin() {
         if (id.isNullOrBlank()) {
             call.sendError(GeolocationErrors.WATCH_ID_NOT_PROVIDED)
         } else {
+            watchJobs.cancel(id)
             watchingCalls.remove(id)?.release(bridge)
             val watchCleared = controller.clearWatch(id)
             if (watchCleared) {
@@ -298,7 +300,7 @@ class GeolocationPlugin : Plugin() {
      * @param call the plugin call
      */
     private fun startWatch(call: PluginCall) {
-        coroutineScope.launch {
+        val job = coroutineScope.launch {
             val watchId = call.callbackId
 
             val locationOptions = createOptions(call)
@@ -317,6 +319,7 @@ class GeolocationPlugin : Plugin() {
                 }
             }
         }
+        watchJobs.register(call.callbackId, job)
         watchingCalls[call.callbackId] = call
     }
 
